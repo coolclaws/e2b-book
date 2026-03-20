@@ -70,6 +70,66 @@ JS SDK 和 Python SDK 提供几乎完全一致的 API 表面。两者共享相�
 
 两者的核心差异在于语言习惯：JS 版使用 Promise 和回调，Python 版同时提供同步和 async 接口。
 
+### 核心流程
+
+JS SDK 处理一次命令执行的内部流程：
+
+```
+开发者代码                     JS SDK 内部                       envd (VM 内)
+    |                              |                                |
+    | sandbox.commands.run("ls")   |                                |
+    +----------------------------->|                                |
+    |                              | 1. 构造 StartRequest           |
+    |                              | 2. Connect RPC 序列化          |
+    |                              +------------------------------->|
+    |                              |                                | 3. /bin/bash -l -c "ls"
+    |                              |                                | 4. fork + exec
+    |                              |   5. Server-Streaming 响应      |
+    |                              |<-------------------------------+
+    |                              | 6. iterateEvents() 解析事件流   |
+    |                              | 7. handleEvents() 分发回调      |
+    |                              |    - onStdout / onStderr       |
+    |                              | 8. 进程退出 -> 收集 exitCode    |
+    |   返回 CommandResult         |                                |
+    |<-----------------------------+                                |
+```
+
+### 模块关系
+
+JS SDK 的模块组合结构：
+
+```
++-------------------------------------------------------------------+
+|                 Sandbox (index.ts, Facade 模式)                    |
+|                                                                   |
+|  +-------------+  +-------------+  +--------+  +---------------+  |
+|  | sandbox.    |  | sandbox.    |  | sandbox|  | sandbox.      |  |
+|  | files       |  | commands    |  | .pty   |  | git           |  |
+|  | (Filesystem)|  | (Commands)  |  | (Pty)  |  | (Git)         |  |
+|  +------+------+  +------+------+  +---+----+  +-------+-------+  |
+|         |                |             |                |          |
+|  +------+----------------+-------------+----------------+------+  |
+|  |               Connect RPC 传输层                             |  |
+|  |  @connectrpc/connect + protobuf 序列化                       |  |
+|  +-------------------------------------------------------------+  |
+|  |               connectionConfig.ts                            |  |
+|  |  API Key | Domain | Timeout | AbortController               |  |
+|  +-------------------------------------------------------------+  |
+|  |               sandboxApi.ts (静态工厂方法)                     |  |
+|  |  create() | connect() | list() | kill()                     |  |
+|  +-------------------------------------------------------------+  |
++-------------------------------------------------------------------+
+```
+
+### 设计取舍：为什么选择 Connect RPC 而非 gRPC-Web
+
+JS SDK 需要同时支持 Node.js 和浏览器环境。备选方案的比较：
+
+- **原生 gRPC（@grpc/grpc-js）**：仅支持 Node.js，不支持浏览器，直接排除。
+- **gRPC-Web**：支持浏览器，但需要在服务端部署 Envoy 等代理来翻译 gRPC-Web 请求为标准 gRPC。这增加了基础设施复杂度。
+- **纯 REST + JSON**：通用但丢失了 protobuf 的类型安全和 Server-Streaming 能力，长连接场景（命令输出、文件监听）需要回退到轮询或 WebSocket。
+- **Connect RPC 胜出**：兼容 gRPC 协议（可直接与 envd 的 gRPC 服务通信），同时支持标准 HTTP（无需代理层），在 Node.js 和浏览器中均可工作，且原生支持 Server-Streaming。
+
 ## 6.6 连接管理与 RPC 通信
 
 SDK 通过 Connect RPC（基于 `@connectrpc/connect`）与 envd 通信。**为什么选择 Connect RPC 而非 gRPC-Web 或纯 REST？** Connect RPC 兼容 gRPC 协议但同时支持标准 HTTP，这意味着 SDK 在浏览器和 Node.js 环境中都能工作，无需额外的代理层。它还原生支持 protobuf 序列化和 HTTP/2 流式传输，非常适合命令输出和文件监听这类长连接场景。

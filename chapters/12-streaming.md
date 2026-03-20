@@ -10,6 +10,40 @@ E2B 的数据流设计分为两个层次。第一层是沙箱内部的通信：e
 
 这种分层设计的原因在于关注点分离。沙箱内部的 envd 负责高效的进程管理和输出收集，它可以针对本地 IPC 场景做优化；而 SDK 到沙箱的通信需要跨越网络边界，需要处理认证、加密、超时等网络层面的问题。
 
+### 核心流程
+
+E2B 双层流式架构的数据流全景：
+
+```
++------------------+
+|   进程命令流      |     RPC Streaming
+|   (Commands)     |
+|                  |
+| SDK              |    Connect RPC      envd           子进程
+|  on_stdout() <---+<-- protobuf <------ pipe <-------- stdout
+|  on_stderr() <---+<-- protobuf <------ pipe <-------- stderr
++------------------+
+
++------------------+
+|  Code Interpreter|     HTTP Streaming
+|  流              |
+|                  |
+| SDK              |    HTTP/JSON        envd           Jupyter
+|  on_stdout() <---+<-- JSON line <----- Kernel <------ execute
+|  on_result() <---+<-- JSON line <----- protocol       result
+|  on_error()  <---+<-- JSON line <-----                error
++------------------+
+```
+
+### 设计取舍：为什么 Code Interpreter 使用 HTTP Streaming 而非复用 RPC
+
+统一使用 RPC Streaming 可以减少协议复杂度，但 E2B 为 Code Interpreter 选择 HTTP Streaming 的原因：
+
+- **输出语义更丰富**：Code Interpreter 的输出不仅有文本流，还有结构化的 `Result`（含多 MIME 类型）、`ExecutionError`（含堆栈跟踪）等复杂对象。JSON 编码提供了足够的灵活性来表示这些异构数据，而 protobuf schema 的变更需要重新编译。
+- **调试友好**：HTTP streaming 的每一行都是可读的 JSON，可以用 `curl` 直接调试；protobuf 二进制流需要专用工具解码。
+- **Jupyter 协议对齐**：Jupyter Kernel 的输出天然是 JSON 消息，直接用 HTTP streaming 转发避免了 JSON -> protobuf -> JSON 的双重转换。
+- **代价**：JSON 编码的体积大于 protobuf（尤其是二进制数据如图像需要 base64 编码），但 Code Interpreter 场景下主要是文本输出，差异可以接受。
+
 ## 进程输出的事件模型
 
 当通过 `Commands` 类（位于 `packages/python-sdk/e2b/sandbox_async/commands/command.py`）执行命令时，SDK 与 envd 之间建立了一个异步事件流。`_start()` 方法将用户命令包装为 bash 调用（`/bin/bash -l -c {cmd}`），发送 `StartRequest` 到 `ProcessClient`。

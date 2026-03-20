@@ -46,6 +46,50 @@ API 服务器的 `packages/api/internal/metrics` 模块在处理每个请求时�
 
 Orchestrator（`packages/orchestrator/internal/metrics`）也生成自己的 span，记录 Firecracker microVM 的启动耗时、快照恢复时间、网络配置耗时等细粒度指标。这些数据对于性能优化（参见第 19 章）极为重要。
 
+### 核心流程
+
+一次沙箱创建请求的分布式追踪链路：
+
+```
+SDK                    API Server              Orchestrator           envd
+ |                         |                        |                  |
+ | trace_id: abc123        |                        |                  |
+ | span: sdk.create        |                        |                  |
+ +------------------------>|                        |                  |
+ |                         | span: api.create       |                  |
+ |                         | (parent: sdk.create)   |                  |
+ |                         |                        |                  |
+ |                         | gRPC metadata:          |                  |
+ |                         | traceparent=abc123      |                  |
+ |                         +----------------------->|                  |
+ |                         |                        | span: orch.      |
+ |                         |                        |   create_vm      |
+ |                         |                        |                  |
+ |                         |                        | span: orch.      |
+ |                         |                        |   restore_       |
+ |                         |                        |   snapshot       |
+ |                         |                        |   (50-150ms)     |
+ |                         |                        |                  |
+ |                         |                        +----------------->|
+ |                         |                        |                  | span: envd.
+ |                         |                        |                  |   ready
+ |                         |                        |<-----------------+
+ |                         |<-----------------------+                  |
+ |<------------------------+                        |                  |
+ |                                                                     |
+ | 完整 trace 可在 OTel 后端可视化                                       |
+ | 总耗时 = api(10ms) + orch(80ms) + snapshot(100ms) + envd(30ms)     |
+```
+
+### 设计取舍：为什么日志收集放在 envd 内部而非 VM 外部
+
+从 VM 外部（通过 Firecracker vsock 或串口）收集日志是一种不依赖沙箱内组件的方案。E2B 选择在 envd 内部收集的原因：
+
+- **进程级粒度**：envd 可以直接 attach 到每个用户进程的 stdout/stderr 管道，提供行级别的日志数据。外部收集只能获取 VM 级别的串口输出，无法区分不同进程。
+- **结构化数据**：envd 可以为每条日志添加进程 ID、时间戳、输出类型等元数据。外部收集得到的是原始字节流，需要额外的解析逻辑。
+- **实时推送**：envd 通过已建立的 RPC 连接即时推送日志，延迟极低。外部收集需要额外的通道（vsock 配置或串口轮询）。
+- **代价**：envd 崩溃会导致日志收集中断。E2B 通过 envd 的健壮性设计（Go 语言的 panic recovery、进程监控）来缓解这一风险。
+
 ## 指标采集与监控
 
 E2B 的 `packages/orchestrator/internal/metrics` 模块负责暴露关键的运行时指标：
